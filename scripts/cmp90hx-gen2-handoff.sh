@@ -34,6 +34,37 @@ wait_gpu() {  # <tries> (2 s each)
     return 1
 }
 
+# PIDs holding /dev/nvidia* (pure /proc scan; no psmisc dependency).
+gpu_holders() {
+    local f d pid
+    for f in /proc/[0-9]*/fd/*; do
+        d=$(readlink "$f" 2>/dev/null) || continue
+        [[ "$d" == /dev/nvidia* ]] || continue
+        pid=${f#/proc/}; pid=${pid%%/*}
+        echo "${pid} $(cat "/proc/${pid}/comm" 2>/dev/null || echo '?')"
+    done | sort -u
+}
+
+wait_free() {  # <tries> (2 s each); 0 once no process holds the GPUs
+    local i
+    for i in $(seq 1 "${1:-30}"); do
+        [[ -z "$(gpu_holders)" ]] && return 0
+        sleep 2
+    done
+    return 1
+}
+
+require_free() {  # <tries>; aborts with the holder list if GPUs stay busy
+    if ! wait_free "${1:-30}"; then
+        log "FATAL: processes still hold /dev/nvidia* - the driver cannot be"
+        log "FATAL: reloaded, and mask writes through the wrong module silently"
+        log "FATAL: fail. Stop GPU workloads - desktop session, inference"
+        log "FATAL: servers, agent sessions - and re-run from a TTY:"
+        gpu_holders | while read -r pid comm; do log "FATAL:   holder pid ${pid} (${comm})"; done
+        exit 1
+    fi
+}
+
 unload_all() {
     modprobe -r "${UNLOAD[@]}" 2>/dev/null || { sleep 2; modprobe -r "${UNLOAD[@]}" 2>/dev/null; }
 }
@@ -57,6 +88,12 @@ if [[ "$(loaded_srcv)" == "$PATCHED_SRCV" ]] && gpu_ok; then
     exit 0
 fi
 
+# The whole handoff depends on unloading the nvidia modules; that is impossible
+# while any process holds /dev/nvidia*. Wait briefly (boot-time races with the
+# display manager may resolve), then fail loudly instead of writing masks
+# through the stock module.
+require_free 45
+
 STOCK="$(find_stock)"
 if [[ -n "$STOCK" ]]; then
     log "priming GPU with stock module: $STOCK"
@@ -73,12 +110,22 @@ else
 fi
 
 log "handing over to the patched module"
+require_free 15
 unload_all
+if lsmod | grep -q '^nvidia '; then
+    log "WARNING: nvidia still loaded after unload - retrying"
+    require_free 15
+    unload_all
+fi
 sleep 2
 modprobe nvidia || { log "FATAL: modprobe nvidia failed"; exit 1; }
 loaded="$(loaded_srcv)"
 if [[ "$loaded" != "$PATCHED_SRCV" ]]; then
-    log "WARNING: loaded srcversion '${loaded:-none}' != patched '$PATCHED_SRCV'"
+    # Continuing would write masks through the stock module, which cannot open
+    # the privilege path - every open would fail and the link stay at Gen1.
+    log "FATAL: loaded srcversion '${loaded:-none}' != patched '$PATCHED_SRCV'"
+    log "FATAL: patched module did not take effect; GPU stays locked"
+    exit 1
 fi
 if wait_gpu 30; then
     modprobe nvidia_uvm 2>/dev/null || true
