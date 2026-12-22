@@ -79,6 +79,10 @@ sudo systemctl start cmp90hx-gen2.service   # or reboot
 ./scripts/verify.sh            # compute + PCIe checks (run as root)
 ```
 
+> The apply step reloads the nvidia modules, so **nothing may hold
+> `/dev/nvidia*`** while it runs (see Caveats). On a desktop machine, run it
+> from a text console (Ctrl+Alt+F2) with the display manager stopped.
+
 For **610.43.03**, `install.sh` fetches the upstream pieces at install time
 (not vendored):
 
@@ -185,7 +189,43 @@ sudo ./scripts/uninstall.sh   # then reboot
 * After a **kernel upgrade**, DKMS rebuilds the stock module but not the
   patched one — re-run `install.sh`, otherwise the card falls back to the
   locked stock module (0.72 TFLOPS + Gen1).
-* Do not run the apply while the GPUs are busy (it reloads the driver).
+* **The GPUs must be completely free when the service runs.** The handoff
+  unloads and reloads the nvidia modules; that is impossible while any process
+  holds `/dev/nvidia*` — a desktop session (gnome-shell keeps the nvidia-drm
+  devices open), inference servers, even an SSH agent session. The handoff
+  script waits briefly for the devices to free up and then **aborts with the
+  holder list** rather than silently writing masks through the stock module
+  (which fails every open with readback `0xffffff8f`/`0xffffffcf` and leaves
+  the link at Gen1). Free them from a text console:
+
+  ```sh
+  sudo systemctl stop gdm        # or lightdm; releases the desktop session
+  # stop your GPU jobs (python/inference servers), then:
+  sudo fuser -v /dev/nvidia*     # must print nothing
+  sudo systemctl restart cmp90hx-gen2.service
+  sudo systemctl start gdm       # afterwards
+  ```
+
+* **Gen2 unlock needs a direct PCIe path.** Through a Thunderbolt 3 eGPU
+  tunnel (Alpine Ridge / Razer Core X and similar) the PCIe link is capped at
+  **Gen1 (2.5 GT/s) by the tunnel itself** — the patch chain still unlocks SM
+  compute there, but the link can never train above Gen1 no matter what the
+  masks say. Check the topology before debugging a "failed" Gen2 apply:
+
+  ```sh
+  # which bridge sits above the card? (JHLxxxx / USB4 = tunnel)
+  basename $(dirname $(readlink -f /sys/bus/pci/devices/0000:68:00.0))
+  # host capability of that bridge (must be >= 5 GT/s for Gen2)
+  sudo lspci -s <bridge-BDF> -vv | grep LnkCap
+  ```
+
+  While locked, the card reports `max_link_speed = 2.5 GT/s`; after a
+  successful Gen2 apply on a direct-attached card it reads `5.0 GT/s`.
+  Thunderbolt hotplug can also drop the card on its own during boot
+  (`pciehp ... Link Down` + Xid 79 "GPU has fallen off the bus") — that is
+  enclosure/tunnel instability, not the unlock; the card recovers via PF FLR
+  or a reboot. OCuLink and plain slots expose the real host capability and
+  are the recommended path for the Gen2 half of the unlock.
 * **L2 cache is a dead end**: measured **2.5 MiB** (half of a 320-bit GA102's nominal
   5 MiB) and determined by the GSP-RM firmware from the VSI (VBIOS/fuses). Host/driver
   writes are rejected by the PLM, privileged V67 writes get rewritten by the GSP, and the
