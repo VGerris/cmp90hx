@@ -4,7 +4,7 @@
 
 One repo for unlocking NVIDIA **CMP 90HX** mining cards
 (`10de:220d` / subsystem `10de:1555`, VBIOS `94.02.74.00.01`/`.05`) on Linux
-with the NVIDIA **open** kernel modules `610.43.03`:
+with the NVIDIA **open** kernel modules `610.43.03` or `620.73.04`:
 
 | Feature | Locked | Unlocked |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ research/                                  single-GPU measurements: AI inference
 ## How it works
 
 ```
-NVIDIA open kernel module source 610.43.03
+NVIDIA open kernel module source 610.43.03 (or 620.73.04, see docs/REBASE-620.73.04.md)
   + pearlfortune 0014/0015   -> compute unlock (V67 chain opens FEAT/SS0/SS1 each boot)
   + jdowning100 0016         -> PCIe Gen2 speed-path writes in kernel
   + this repo 0017           -> multi-round link retrain (fixes Gen1 fallback)
@@ -79,13 +79,52 @@ sudo systemctl start cmp90hx-gen2.service   # or reboot
 ./scripts/verify.sh            # compute + PCIe checks (run as root)
 ```
 
-`install.sh` fetches the upstream pieces at install time (not vendored):
+For **610.43.03**, `install.sh` fetches the upstream pieces at install time
+(not vendored):
 
 * pearlfortune/cmpunlocker v0.1.28 90HX stockflow (MIT) — patches `0014`/`0015`
 * jdowning100/cmpunlocker rejoin16 patch `0016` (GPL-2.0, pinned commit)
 * NVIDIA open kernel module source `610.43.03`
 
 and applies this repo's `patches/0017-cmp90hx-gen2-retrain-retry.patch`.
+
+For **620.73.04**, the whole chain is rebased and vendored in
+`patches/620.73.04/` (`0100`–`0103`); no upstream downloads beyond the
+NVIDIA source itself. `install.sh` detects the driver version and picks
+the right chain. Rebase notes: [docs/REBASE-620.73.04.md](docs/REBASE-620.73.04.md).
+
+### Driver version mismatch
+
+If the installer aborts with e.g.
+`[FAIL] nvidia driver is '625.19.03'; expected 610.43.03 ...`, your distro
+ships a driver version this repo has no patch chain for. Ubuntu
+**620.73.04** (`nvidia-driver-620-open`) is supported and needs no action.
+For any other version, either downgrade to the supported 610.43.03 from
+NVIDIA's runfile (the distro archive has no 610.43.03):
+
+```sh
+sudo apt purge nvidia-driver-620-open nvidia-driver-620 nvidia-dkms-620-open
+sudo apt autoremove --purge
+wget https://us.download.nvidia.com/XFree86/Linux-x86_64/610.43.03/NVIDIA-Linux-x86_64-610.43.03.run
+sudo sh NVIDIA-Linux-x86_64-610.43.03.run --kernel-module-type=open
+sudo reboot
+```
+
+After the reboot, check and re-run:
+
+```sh
+modinfo -F version nvidia    # must print 610.43.03
+sudo ./scripts/install.sh
+```
+
+The runfile installs the matching userspace (nvidia-smi, libnvidia-compute)
+too — 610 kernel modules against 620 userspace will not load. Do not
+reinstall the distro driver meta-packages afterwards, or apt will pull the
+newer stack back. Uninstall the runfile driver with `sudo nvidia-uninstall`.
+
+The other option — rebasing the chain onto a newer driver — is how
+`620.73.04` got supported; follow [docs/REBASE-620.73.04.md](docs/REBASE-620.73.04.md)
+for the recipe and re-verify the 2-mask set on real hardware.
 
 ## Verify / benchmark
 
@@ -110,8 +149,9 @@ throughput and H2D/D2H/on-device bandwidth. Reference numbers in
 ## Requirements
 
 * CMP 90HX `10de:220d` / `1555`, VBIOS `94.02.74.00.01` or `.05`
-* NVIDIA **open** kernel modules `610.43.03` installed (runfile; the installer
-  checks `modinfo -F version nvidia`)
+* NVIDIA **open** kernel modules `610.43.03` or `620.73.04` installed
+  (the installer checks `modinfo -F version nvidia` and picks the patch
+  chain accordingly)
 * kernel headers, `make`, `gcc`, `patch`, `setpci`, `python3`
 * Secure Boot **off** (patched modules are unsigned)
 
@@ -123,8 +163,11 @@ sudo ./scripts/uninstall.sh   # then reboot
 
 ## Caveats
 
-* Bound to driver **610.43.03 open**. A different driver version needs the
-  patches rebased and the 2-mask set re-verified.
+* Bound to driver **610.43.03 open** (upstream chain) or **620.73.04 open**
+  (vendored rebase). Any other driver version needs the patches rebased
+  and the 2-mask set re-verified — see [docs/REBASE-620.73.04.md](docs/REBASE-620.73.04.md).
+  The 620.73.04 path passed build/round-trip checks; its **runtime**
+  behaviour on the card (mask read-backs, Gen2) still needs `verify.sh`.
 * **Cold-boot order matters**: the patched module must NOT be the first nvidia
   driver load of a power cycle. Its V67 chain replaces the signature memdesc a
   plain stock GSP boot leaves behind; loading it first fails

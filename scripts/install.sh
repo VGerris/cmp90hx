@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
-# Build + install the patched NVIDIA open 610.43.03 module (compute + PCIe
-# Gen2 unlock) and the boot service.
+# Build + install the patched NVIDIA open kernel module (compute + PCIe Gen2
+# unlock) and the boot service. Supported drivers:
 #
-# Upstream pieces are fetched at install time (not vendored):
-#   - pearlfortune/cmpunlocker v0.1.28 90HX stockflow bundle (MIT): patches 0014/0015
-#   - jdowning100/cmpunlocker rejoin16 patch 0016 (GPL-2.0, pinned commit)
-#   - NVIDIA open kernel module source 610.43.03
-# This repo adds patches/0017 (retrain retry) and the minimal-2-mask apply.
+#   610.43.03 - upstream patch chain fetched at install time (not vendored):
+#     - pearlfortune/cmpunlocker v0.1.28 90HX stockflow bundle (MIT): patches 0014/0015
+#     - jdowning100/cmpunlocker rejoin16 patch 0016 (GPL-2.0, pinned commit)
+#     - this repo's patches/0017 (retrain retry)
+#
+#   620.73.04 - the whole chain rebased for 620, vendored in
+#     patches/620.73.04/ (see docs/REBASE-620.73.04.md for what moved).
+#
+# Both paths end up with the same functionality: compute unlock + PCIe Gen2
+# multi-round retrain + the minimal-2-mask apply.
 set -Eeuo pipefail
 
-DRIVER_EXPECT=610.43.03
-NV_SRC_SHA256=7e118923c7a23edc36114d63273a46e3e04e9af98695a42203e7ac2dfe9fc1dc
+NV_SRC_SHA256_610=7e118923c7a23edc36114d63273a46e3e04e9af98695a42203e7ac2dfe9fc1dc
+NV_SRC_SHA256_620=3a107b31b22d6f5c8da34e5e22a66e38ccdb7a92ee23266d0e064d3b9635c93f
 PEARL_URL=https://github.com/pearlfortune/cmpunlocker/releases/download/v0.1.28
 PEARL_ASSET=cmpunlocker-v0.1.28-linux-x64-90hx-stockflow
 JD_COMMIT=2cdc63cf1ab80d8128cf9e77216e3f3c132b212f
 JD_0016_URL=https://raw.githubusercontent.com/jdowning100/cmpunlocker/${JD_COMMIT}/90hx/0016-6104303-cmp90hx-stockflow-rejoin16-pcie-jtag-plm.patch
-NV_SRC_URL=https://download.nvidia.com/XFree86/NVIDIA-kernel-module-source/NVIDIA-kernel-module-source-${DRIVER_EXPECT}.tar.xz
 
 PREFIX=/opt/cmp90hx-gen2
 WORK="${WORK:-/var/tmp/cmp90hx-gen2-build}"
@@ -36,47 +40,64 @@ grep -q '10de:220d' /tmp/.cmp90-lspci.$$ || die "no CMP 90HX (10de:220d) found"
 rm -f /tmp/.cmp90-lspci.$$
 
 cur="$(modinfo -F version nvidia 2>/dev/null || true)"
-[[ "$cur" == "$DRIVER_EXPECT" ]] || die "nvidia driver is '$cur', expected $DRIVER_EXPECT (open modules)"
+case "$cur" in
+    610.43.03) FLAVOR=610; NV_SRC_SHA256="$NV_SRC_SHA256_610" ;;
+    620.73.04) FLAVOR=620; NV_SRC_SHA256="$NV_SRC_SHA256_620" ;;
+    *) die "nvidia driver is '$cur'; expected 610.43.03 (upstream patch chain) or 620.73.04 (vendored rebase), open modules only" ;;
+esac
+NV_SRC_URL=https://download.nvidia.com/XFree86/NVIDIA-kernel-module-source/NVIDIA-kernel-module-source-${cur}.tar.xz
+info "driver flavor: $FLAVOR ($cur)"
 lic="$(modinfo -F license nvidia 2>/dev/null || true)"
 case "$lic" in *MIT*|*GPL*) ;; *) info "WARNING: module license '$lic' does not look open" ;; esac
 
 mkdir -p "$WORK"
 cd "$WORK"
 
-# 1. pearlfortune bundle (patches 0014/0015)
-if [[ ! -f "${PEARL_ASSET}.tar.gz" ]]; then
-    info "downloading pearlfortune ${PEARL_ASSET}"
-    curl -fL --retry 3 -o "${PEARL_ASSET}.tar.gz" "${PEARL_URL}/${PEARL_ASSET}.tar.gz"
-    curl -fL --retry 3 -o SHA256SUMS "${PEARL_URL}/SHA256SUMS"
-    sha256sum -c SHA256SUMS --ignore-missing
+# 1. upstream patch chain (610 only; 620 uses the vendored rebased series)
+if [[ "$FLAVOR" == 610 ]]; then
+    if [[ ! -f "${PEARL_ASSET}.tar.gz" ]]; then
+        info "downloading pearlfortune ${PEARL_ASSET}"
+        curl -fL --retry 3 -o "${PEARL_ASSET}.tar.gz" "${PEARL_URL}/${PEARL_ASSET}.tar.gz"
+        curl -fL --retry 3 -o SHA256SUMS "${PEARL_URL}/SHA256SUMS"
+        sha256sum -c SHA256SUMS --ignore-missing
+    fi
+    [[ -d "${PEARL_ASSET}" ]] || tar xzf "${PEARL_ASSET}.tar.gz"
+    BUNDLE="${WORK}/${PEARL_ASSET}/stockflow/${cur}"
+    [[ -d "$BUNDLE/patches" ]] || die "unexpected bundle layout: $BUNDLE"
+
+    # 3. jdowning100 0016 patch
+    if [[ ! -f 0016-jd.patch ]]; then
+        info "downloading jdowning100 rejoin16 patch (${JD_COMMIT:0:12})"
+        curl -fL --retry 3 -o 0016-jd.patch "$JD_0016_URL"
+    fi
+else
+    ls "$REPO"/patches/620.73.04/010*.patch >/dev/null 2>&1 \
+        || die "missing vendored 620.73.04 rebased patches in $REPO/patches/620.73.04/"
 fi
-[[ -d "${PEARL_ASSET}" ]] || tar xzf "${PEARL_ASSET}.tar.gz"
-BUNDLE="${WORK}/${PEARL_ASSET}/stockflow/${DRIVER_EXPECT}"
-[[ -d "$BUNDLE/patches" ]] || die "unexpected bundle layout: $BUNDLE"
 
 # 2. NVIDIA open kernel module source
-if [[ ! -f "NVIDIA-kernel-module-source-${DRIVER_EXPECT}.tar.xz" ]]; then
-    info "downloading NVIDIA kernel module source ${DRIVER_EXPECT}"
-    curl -fL --retry 3 -o "NVIDIA-kernel-module-source-${DRIVER_EXPECT}.tar.xz" "$NV_SRC_URL"
+if [[ ! -f "NVIDIA-kernel-module-source-${cur}.tar.xz" ]]; then
+    info "downloading NVIDIA kernel module source ${cur}"
+    curl -fL --retry 3 -o "NVIDIA-kernel-module-source-${cur}.tar.xz" "$NV_SRC_URL"
 fi
-echo "${NV_SRC_SHA256}  NVIDIA-kernel-module-source-${DRIVER_EXPECT}.tar.xz" | sha256sum -c -
-
-# 3. jdowning100 0016 patch
-if [[ ! -f 0016-jd.patch ]]; then
-    info "downloading jdowning100 rejoin16 patch (${JD_COMMIT:0:12})"
-    curl -fL --retry 3 -o 0016-jd.patch "$JD_0016_URL"
-fi
+echo "${NV_SRC_SHA256}  NVIDIA-kernel-module-source-${cur}.tar.xz" | sha256sum -c -
 
 # 4. build tree
 info "extracting + patching source"
 rm -rf "src-${KREL}" && mkdir -p "src-${KREL}"
-tar xf "NVIDIA-kernel-module-source-${DRIVER_EXPECT}.tar.xz" -C "src-${KREL}" --strip-components=1
+tar xf "NVIDIA-kernel-module-source-${cur}.tar.xz" -C "src-${KREL}" --strip-components=1
 (
     cd "src-${KREL}"
-    patch -p1 -s < "$BUNDLE/patches/0014-"*.patch
-    patch -p1 -s < "$BUNDLE/patches/0015-"*.patch
-    patch -p1 -s < "$WORK/0016-jd.patch"
-    patch -p1 -s < "$REPO/patches/0017-cmp90hx-gen2-retrain-retry.patch"
+    if [[ "$FLAVOR" == 610 ]]; then
+        patch -p1 -s < "$BUNDLE/patches/0014-"*.patch
+        patch -p1 -s < "$BUNDLE/patches/0015-"*.patch
+        patch -p1 -s < "$WORK/0016-jd.patch"
+        patch -p1 -s < "$REPO/patches/0017-cmp90hx-gen2-retrain-retry.patch"
+    else
+        for p in "$REPO"/patches/620.73.04/010*.patch; do
+            patch -p1 -s < "$p"
+        done
+    fi
     # low-memory friendly build of the huge generated firmware blob
     if ! grep -qF CMP90_LOW_MEM_G_BINDATA src/nvidia/Makefile; then
         printf '\n# low-mem: compile generated/g_bindata.c at O0\n' >> src/nvidia/Makefile
@@ -87,7 +108,7 @@ tar xf "NVIDIA-kernel-module-source-${DRIVER_EXPECT}.tar.xz" -C "src-${KREL}" --
 
 ART="src-${KREL}/kernel-open"
 [[ -f "$ART/nvidia.ko" ]] || die "build did not produce nvidia.ko"
-[[ "$(modinfo -F version "$ART/nvidia.ko")" == "$DRIVER_EXPECT" ]] || die "built module version mismatch"
+[[ "$(modinfo -F version "$ART/nvidia.ko")" == "$cur" ]] || die "built module version mismatch"
 [[ "$(modinfo -F vermagic "$ART/nvidia.ko" | awk '{print $1}')" == "$KREL" ]] || die "vermagic mismatch"
 strings "$ART/nvidia.ko" > /tmp/.cmp90-strings.$$ 2>/dev/null || true
 grep -q CMP90_STOCKFLOW_REJOIN16 /tmp/.cmp90-strings.$$ || die "rejoin16 marker missing"

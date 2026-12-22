@@ -4,7 +4,7 @@
 
 一个仓库搞定 NVIDIA **CMP 90HX** 矿卡（`10de:220d` / 子系统 `10de:1555`，
 VBIOS `94.02.74.00.01`/`.05`）在 Linux + NVIDIA **open** 内核模块
-`610.43.03` 下的全部解锁，以及解锁后的实测数据与可用工作负载
+`610.43.03` / `620.73.04` 下的全部解锁，以及解锁后的实测数据与可用工作负载
 （AI 推理 / 文生图 / 压力测试）。
 
 | 项目 | 锁定状态 | 解锁后 |
@@ -75,13 +75,17 @@ sudo systemctl start cmp90hx-gen2.service   # 或直接重启
 ./scripts/verify.sh            # 验证算力 + PCIe（需要 root）
 ```
 
-`install.sh` 在安装时拉取上游（不 vendor）：
+`install.sh` 在 610.43.03 下安装时拉取上游（不 vendor）：
 
 * pearlfortune/cmpunlocker v0.1.28 90HX stockflow（MIT）——补丁 `0014`/`0015`
 * jdowning100/cmpunlocker rejoin16 补丁 `0016`（GPL-2.0，固定 commit）
 * NVIDIA open 内核模块源码 `610.43.03`
 
 并应用本仓库的 `patches/0017-cmp90hx-gen2-retrain-retry.patch`。
+
+**620.73.04**：整条补丁链已 rebase 并 vendor 在 `patches/620.73.04/`
+（`0100`–`0103`），`install.sh` 按驱动版本自动选择。Rebase 记录见
+[docs/REBASE-620.73.04.md](docs/REBASE-620.73.04.md)（英文）。
 
 ## 验证 / 基准
 
@@ -106,8 +110,8 @@ H2D/D2H/板载带宽，参考数据见 `docs/RESULTS.md`；解锁后的实际工
 ## 环境要求
 
 * CMP 90HX `10de:220d` / `1555`，VBIOS `94.02.74.00.01` 或 `.05`
-* NVIDIA **open** 内核模块 `610.43.03`（runfile 安装；脚本会检查
-  `modinfo -F version nvidia`）
+* NVIDIA **open** 内核模块 `610.43.03` 或 `620.73.04`；脚本会检查
+  `modinfo -F version nvidia` 并自动选择对应补丁链
 * 内核头文件、`make`、`gcc`、`patch`、`setpci`、`python3`
 * **关闭 Secure Boot**（补丁模块未签名）
 
@@ -119,7 +123,10 @@ sudo ./scripts/uninstall.sh   # 然后重启
 
 ## 注意
 
-* 绑定驱动 **610.43.03 open**；换驱动版本需 rebase 补丁并重新验证 2 掩码。
+* 绑定驱动 **610.43.03 open**（上游补丁链）或 **620.73.04 open**（本仓库
+  vendor 的 rebase 版）；其他驱动版本需 rebase 补丁并重新验证 2 掩码，
+  见 `docs/REBASE-620.73.04.md`。620.73.04 已通过编译/往返验证，
+  **上卡运行时**（掩码回读、Gen2）仍需 `verify.sh` 实测。
 * **冷启动顺序很重要**：补丁模块**不能**是一个电源周期里第一个加载的 nvidia
   驱动——它的 V67 链要替换 stock GSP boot 留下的 signature memdesc，抢先加载会
   `RmInitAdapter failed (0x62:0x40:2119)` 并把 GPU 卡在 WPR2（只能重启恢复）。

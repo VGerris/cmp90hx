@@ -1,0 +1,49 @@
+diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -64,6 +64,8 @@
+ #endif
+ 
+ #include <linux/firmware.h>
++static DEFINE_MUTEX(cmp90_rejoin15_start_lock);
++
+ #include <linux/cdev.h>
+ 
+ #include <sound/core.h>             /* HDA struct snd_card */
+@@ -1868,6 +1870,19 @@
+             return -EBUSY;
+         }
+ 
++        if ((nv->pci_info.device_id == 0x220d) &&
++            (nv->subsystem_vendor == 0x10de) &&
++            (nv->subsystem_id == 0x1555))
++        {
++            NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                          "CMP90_STOCKFLOW_REJOIN15: waiting for serialized "
++                          "nv_start_device\n");
++            mutex_lock(&cmp90_rejoin15_start_lock);
++            NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                          "CMP90_STOCKFLOW_REJOIN15: entered serialized "
++                          "nv_start_device\n");
++        }
++
+         rc = nv_start_device(nv, sp);
+         if ((rc != 0) &&
+             (nv->pci_info.device_id == 0x220d) &&
+@@ -1885,6 +1900,16 @@
+                           "CMP90_STOCKFLOW_REJOIN14: nv_start_device retry "
+                           "completed rc=%d flags=0x%x\n",
+                           rc, nv->flags);
++        }
++        if ((nv->pci_info.device_id == 0x220d) &&
++            (nv->subsystem_vendor == 0x10de) &&
++            (nv->subsystem_id == 0x1555))
++        {
++            NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                          "CMP90_STOCKFLOW_REJOIN15: leaving serialized "
++                          "nv_start_device rc=%d flags=0x%x\n",
++                          rc, nv->flags);
++            mutex_unlock(&cmp90_rejoin15_start_lock);
+         }
+         if (rc != 0)
+             return rc;
